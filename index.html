@@ -682,7 +682,7 @@
       </p>
     </div>
 
-    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.15.0</p>
+    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.16.1</p>
   </div>
 </div>
 
@@ -989,6 +989,14 @@
 <div id="omschrijvingModal" class="modal-overlay hidden" onclick="if(event.target===this) sluitOmschrijvingModal()">
   <div class="modal-box" style="max-width:420px">
     <div id="omschrijvingModal-inhoud"></div>
+  </div>
+</div>
+
+<!-- Deel 170, Kay's verzoek: Horeca kan hier zelf een reservering toevoegen
+     die nergens anders geregistreerd staat (zie openHorecaReserveringModal). -->
+<div id="horecaReserveringModal" class="modal-overlay hidden" onclick="if(event.target===this) sluitHorecaReserveringModal()">
+  <div class="modal-box" style="max-width:340px">
+    <div id="horecaReserveringModal-inhoud"></div>
   </div>
 </div>
 
@@ -1315,10 +1323,11 @@ function lijnKopMetTelling(g, aantalAangemeld){
 // Invaller-rijen", ongeacht koppelstatus, dus dat hoeft hier niet de hele
 // paren-berekening te herhalen.
 async function berekenAvondTellingen(avondId){
-  const [records, invallerRows, nietBridgeRows] = await Promise.all([
+  const [records, invallerRows, nietBridgeRows, horecaOverrides] = await Promise.all([
     loadAanwezigheidVoorAvond(avondId),
     loadInvallersVoorAvond(avondId),
-    loadGolfdashboardNietBridgeVoorAvond(avondId)
+    loadGolfdashboardNietBridgeVoorAvond(avondId),
+    loadHorecaOverridesVoorAvond(avondId)
   ]);
   const aanmeldingen = records.filter(r=>r.aanwezig===true).length + invallerRows.length;
   // Deel 116, Kay's verzoek: "Niet-Bridge"-golfdashboard-diners (geen
@@ -1334,9 +1343,20 @@ async function berekenAvondTellingen(avondId){
   // meetellen in "Aantal Horeca", zowel voor Bridge-leden (aanwezigheid) als
   // voor Niet-Bridge-namen. Invallers hebben geen Golfdashboard-koppeling en
   // dus geen gasten-veld, die tellen zoals voorheen gewoon als 1.
-  const horeca = records.filter(r=>r.diner===true).reduce((som,r)=>som + 1 + (r.golfdashboard_gasten || 0), 0)
-    + invallerRows.filter(r=>r.diner===true).length
-    + nietBridgeRows.reduce((som,r)=>som + 1 + (r.golfdashboard_gasten || 0), 0);
+  // Deel 170, Kay's verzoek: Horeca's eigen annuleringen/toevoegingen
+  // (avond_horeca_overrides, zie loadHorecaOverridesVoorAvond) tellen hier
+  // ook mee, zodat "Aantal Horeca" -- overal waar deze functie gebruikt
+  // wordt, ook het statistiekvlak bij Admin > Indeling -- altijd het
+  // daadwerkelijke aantal te bereiden maaltijden toont, inclusief Horeca's
+  // eigen correcties.
+  const geannuleerdLidIds = new Set(horecaOverrides.filter(o=>o.actie==='annuleren' && o.lid_id).map(o=>o.lid_id));
+  const geannuleerdInvallerIds = new Set(horecaOverrides.filter(o=>o.actie==='annuleren' && o.invaller_row_id).map(o=>o.invaller_row_id));
+  const geannuleerdReviewIds = new Set(horecaOverrides.filter(o=>o.actie==='annuleren' && o.golfdashboard_review_id).map(o=>o.golfdashboard_review_id));
+  const toegevoegdeOverrides = horecaOverrides.filter(o=>o.actie==='toevoegen');
+  const horeca = records.filter(r=>r.diner===true && !geannuleerdLidIds.has(r.lid_id)).reduce((som,r)=>som + 1 + (r.golfdashboard_gasten || 0), 0)
+    + invallerRows.filter(r=>r.diner===true && !geannuleerdInvallerIds.has(r.id)).length
+    + nietBridgeRows.filter(r=>!geannuleerdReviewIds.has(r.id)).reduce((som,r)=>som + 1 + (r.golfdashboard_gasten || 0), 0)
+    + toegevoegdeOverrides.reduce((som,o)=>som + 1 + (o.aantal_gasten || 0), 0);
   const tafels = Math.ceil(aanmeldingen / 4);
   return { aanmeldingen, tafels, horeca };
 }
@@ -3746,6 +3766,189 @@ async function loadGolfdashboardNietBridgeVoorAvond(avondId){
   return golfdashboardNietBridgeCache[avondId];
 }
 
+// Deel 170, Kay's verzoek: Horeca (en Balie > Horeca) kunnen zelf een
+// reservering toevoegen of annuleren, op een manier die een Golfdashboard-
+// hersync nooit kan terugdraaien -- zie het gesprek hierover. avond_horeca_
+// overrides is daarom een volledig losse tabel, die de Golfdashboard-sync
+// (golfdashboard-horeca-sync, de Edge Function) nooit aanraakt: die weet
+// niet dat deze tabel bestaat. Bij het opbouwen van de horecalijst
+// (berekenHorecaLijstHtml hieronder) wordt deze tabel als laatste stap
+// toegepast op de rauwe Bridge-/Golfdashboard-data -- dus ook meteen na een
+// verse sync, waardoor een annulering nooit meer "terugkomt".
+// Twee soorten rijen (kolom 'actie'):
+//  - 'annuleren': verwijst naar een bestaande reservering via precies één
+//    van lid_id (Bridge-lid), invaller_row_id (Invaller) of
+//    golfdashboard_review_id (Golfdashboard-naam zonder lid-koppeling,
+//    verwijst naar golfdashboard_match_review.id). Die reservering wordt
+//    uit de telling gehaald en grijs/doorgestreept getoond, met een
+//    Herstel-knop (verwijdert simpelweg deze rij weer).
+//  - 'toevoegen': een vrije naam (kolom 'naam') die nergens anders
+//    geregistreerd staat, met optioneel aantal_gasten/opmerking -- komt er
+//    gewoon als normale regel bij.
+// gezet_door ('horeca'/'balie'/'admin') en gezet_op zijn puur voor het
+// label in de lijst ("geannuleerd door Horeca, 14:32") -- Balie en Horeca
+// delen één gezamenlijke login, dus een individuele naam is hier niet
+// beschikbaar (zelfde beperking als bij koffertjes-annulering).
+// Bewust GEEN foreign-key-constraints naar leden/avond_invallers/
+// golfdashboard_match_review/speelavonden: de andere avond_*-tabellen in
+// deze app lijken dat ook niet te gebruiken (voor zover zichtbaar in hoe de
+// rest van dit bestand ermee omgaat) en koppelen puur op applicatieniveau --
+// zelfde aanpak hier, om het risico op een mislukte migratie door een
+// kolomtype-mismatch te vermijden. SQL om zelf te draaien:
+//
+//   create table if not exists avond_horeca_overrides (
+//     id uuid primary key default gen_random_uuid(),
+//     speelavond_id uuid not null,
+//     actie text not null check (actie in ('toevoegen','annuleren')),
+//     lid_id uuid,
+//     invaller_row_id uuid,
+//     golfdashboard_review_id uuid,
+//     naam text,
+//     aantal_gasten integer not null default 0,
+//     opmerking text,
+//     gezet_door text not null default 'horeca',
+//     gezet_op timestamptz not null default now()
+//   );
+//   create index if not exists avond_horeca_overrides_speelavond_idx
+//     on avond_horeca_overrides (speelavond_id);
+//
+// Let op: als er voor de andere avond_*-tabellen Row Level Security-policies
+// actief zijn (waarschijnlijk, gezien het onderscheid tussen Beheerder/
+// Balie/Horeca-rollen), heeft deze nieuwe tabel dezelfde policy nodig --
+// anders krijgt Horeca hier straks een "permission denied" bij het
+// opslaan. Dat kan ik niet vanaf hier instellen; even controleren in
+// Supabase.
+let horecaOverrideCache = {};
+
+async function loadHorecaOverridesVoorAvond(avondId){
+  if(horecaOverrideCache[avondId]) return horecaOverrideCache[avondId];
+  const { data, error } = await db.from('avond_horeca_overrides').select('*').eq('speelavond_id', avondId);
+  if(error){ toast('Kon horeca-aanpassingen niet laden'); return []; }
+  horecaOverrideCache[avondId] = data || [];
+  return horecaOverrideCache[avondId];
+}
+
+function horecaGezetDoorHuidigeRol(){
+  if(currentUser?.is_horeca) return 'horeca';
+  if(currentUser?.is_balie) return 'balie';
+  if(currentUser?.is_admin) return 'admin';
+  return 'onbekend';
+}
+
+function herlaadHorecaHuidigeScherm(avondId){
+  const modal = document.getElementById('horecaModal');
+  if(modal && !modal.classList.contains('hidden')) return toonHorecaOverzicht(avondId);
+  if(document.getElementById('balieHorecaPage')?.classList.contains('active')) return toonBalieHorecaLijst(avondId);
+}
+
+let horecaReserveringModalAvondId = null;
+
+function openHorecaReserveringModal(avondId){
+  horecaReserveringModalAvondId = avondId;
+  document.getElementById('horecaReserveringModal-inhoud').innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px">
+      <div style="font-weight:600">Reservering toevoegen</div>
+      <button class="modal-sluit-knop" onclick="sluitHorecaReserveringModal()" title="Sluiten" aria-label="Sluiten">✕</button>
+    </div>
+    <div class="form-group">
+      <label>Naam</label>
+      <input id="horecaReservering-naam" type="text" maxlength="80" placeholder="Naam">
+    </div>
+    <div class="form-group">
+      <label>Categorie</label>
+      <select id="horecaReservering-categorie">
+        <option value="niet_bridge" selected>Niet-Bridge</option>
+        <option value="bridge">Bridge</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label>Aantal extra gasten (bovenop deze naam)</label>
+      <input id="horecaReservering-gasten" type="number" min="0" value="0">
+    </div>
+    <div class="form-group" style="margin-bottom:16px">
+      <label>Opmerking (optioneel)</label>
+      <textarea id="horecaReservering-opmerking" maxlength="200" rows="2" style="width:100%;resize:none;font-family:inherit;font-size:15px;color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius);padding:8px 10px;box-sizing:border-box"></textarea>
+    </div>
+    <button type="button" class="btn btn-primary" style="width:100%;justify-content:center" onclick="bevestigHorecaReserveringToevoegen()">Toevoegen</button>`;
+  document.getElementById('horecaReserveringModal').classList.remove('hidden');
+}
+
+function sluitHorecaReserveringModal(){
+  document.getElementById('horecaReserveringModal').classList.add('hidden');
+  horecaReserveringModalAvondId = null;
+}
+
+async function bevestigHorecaReserveringToevoegen(){
+  const avondId = horecaReserveringModalAvondId;
+  const naam = (document.getElementById('horecaReservering-naam').value || '').trim();
+  const categorie = document.getElementById('horecaReservering-categorie').value;
+  const gasten = document.getElementById('horecaReservering-gasten').value;
+  const opmerking = (document.getElementById('horecaReservering-opmerking').value || '').trim();
+  if(!naam){ toast('Vul een naam in'); return; }
+  sluitHorecaReserveringModal();
+  await voegHorecaReserveringToe(avondId, naam, gasten, opmerking, categorie);
+}
+
+// Deel 171, Kay's melding: handmatige toevoegingen kwamen altijd in de
+// "Bridge"-lijst terecht, ook als het om een niet-bridgende introducé ging
+// -- de categorie (Bridge/Niet-Bridge, gekozen in het toevoeg-formulier,
+// zie openHorecaReserveringModal) bepaalt nu in berekenHorecaLijstHtml in
+// welke lijst de reservering verschijnt, net als bij de "echte"
+// Golfdashboard-/Bridge-namen.
+async function voegHorecaReserveringToe(avondId, naam, aantalGasten, opmerking, categorie){
+  naam = (naam || '').trim();
+  if(!naam){ toast('Vul een naam in'); return; }
+  categorie = categorie === 'bridge' ? 'bridge' : 'niet_bridge';
+  const { error } = await db.from('avond_horeca_overrides').insert({
+    speelavond_id: avondId, actie: 'toevoegen', naam, categorie,
+    aantal_gasten: Math.max(0, parseInt(aantalGasten, 10) || 0),
+    opmerking: opmerking || null,
+    gezet_door: horecaGezetDoorHuidigeRol()
+  });
+  if(error){ toast('Toevoegen mislukt'); return; }
+  delete horecaOverrideCache[avondId];
+  toast('Reservering toegevoegd');
+  await herlaadHorecaHuidigeScherm(avondId);
+}
+
+// sleutel: precies één van {lid_id}, {invaller_row_id} of {golfdashboard_review_id}
+// -- zie de drie dunne, specifieke wrapper-functies hieronder (zodat de
+// onclick-attributen in de HTML gewone losse string-argumenten blijven,
+// net als de rest van deze app, i.p.v. een object erin te moeten stoppen).
+async function annuleerHorecaReservering(avondId, sleutel){
+  const kolom = sleutel.lid_id ? 'lid_id' : (sleutel.invaller_row_id ? 'invaller_row_id' : 'golfdashboard_review_id');
+  const waarde = sleutel[kolom];
+  const al = (horecaOverrideCache[avondId] || []).some(o=>o.actie==='annuleren' && o[kolom]===waarde);
+  if(al) return; // al geannuleerd -- geen dubbele rij
+  const { error } = await db.from('avond_horeca_overrides').insert({
+    speelavond_id: avondId, actie: 'annuleren',
+    lid_id: sleutel.lid_id || null,
+    invaller_row_id: sleutel.invaller_row_id || null,
+    golfdashboard_review_id: sleutel.golfdashboard_review_id || null,
+    gezet_door: horecaGezetDoorHuidigeRol()
+  });
+  if(error){ toast('Annuleren mislukt'); return; }
+  delete horecaOverrideCache[avondId];
+  toast('Reservering geannuleerd');
+  await herlaadHorecaHuidigeScherm(avondId);
+}
+function annuleerHorecaReserveringLid(avondId, lidId){ return annuleerHorecaReservering(avondId, { lid_id: lidId }); }
+function annuleerHorecaReserveringInvaller(avondId, invallerRowId){ return annuleerHorecaReservering(avondId, { invaller_row_id: invallerRowId }); }
+function annuleerHorecaReserveringNietBridge(avondId, reviewId){ return annuleerHorecaReservering(avondId, { golfdashboard_review_id: reviewId }); }
+
+// Eén en dezelfde functie voor zowel "Herstel" (een annulering ongedaan
+// maken -- de oorspronkelijke reservering komt vanzelf terug zodra deze
+// override-rij weg is) als "Verwijderen" (een handmatig toegevoegde
+// reservering weer weghalen) -- in beide gevallen is het gewoon deze ene
+// override-rij die verwijderd moet worden; alleen het knoplabel verschilt.
+async function verwijderHorecaOverride(overrideId, avondId){
+  const { error } = await db.from('avond_horeca_overrides').delete().eq('id', overrideId);
+  if(error){ toast('Mislukt'); return; }
+  delete horecaOverrideCache[avondId];
+  toast('Gewijzigd');
+  await herlaadHorecaHuidigeScherm(avondId);
+}
+
 // Indeler kiest (of corrigeert) het lid in de dropdown en bevestigt: de
 // deelnemer komt in de horeca-lijst terecht (diner=true), met behoud van de
 // bestaande aanwezig/diner_opmerking-waarde -- zelfde patroon als setDiner/
@@ -6009,16 +6212,35 @@ function berekenHorecaKolomAantal(aantalNamen){
   return 1;
 }
 
-async function berekenHorecaLijstHtml(avondId){
+// bewerkbaar (deel 170): true op de twee plekken waar Horeca/Balie zelf een
+// reservering mag toevoegen/annuleren (Horeca-login en Balie > Horeca) --
+// dan komen de Toevoegen/Annuleren/Herstel-knoppen erbij. Bij Admin's eigen
+// Horecalijst-popup (toonHorecaOverzicht) blijft dit false: Admin ziet wel
+// dezelfde, al gecorrigeerde lijst (inclusief de grijze "geannuleerd
+// door..."-regels, voor diezelfde transparantie), maar kan de knoppen zelf
+// niet gebruiken -- dat is bewust zo afgesproken, niet een vergeten stukje.
+async function berekenHorecaLijstHtml(avondId, opties){
+  const bewerkbaar = !!(opties && opties.bewerkbaar);
   const avond = speelavonden.find(a=>a.id===avondId);
   if(!avond) return null;
 
-  const [records, invallerRowsVoorHoreca, tellingen, nietBridgeRows] = await Promise.all([
+  const [records, invallerRowsVoorHoreca, tellingen, nietBridgeRows, horecaOverrides] = await Promise.all([
     loadAanwezigheidVoorAvond(avondId),
     loadInvallersVoorAvond(avondId),
     berekenAvondTellingen(avondId),
-    loadGolfdashboardNietBridgeVoorAvond(avondId)
+    loadGolfdashboardNietBridgeVoorAvond(avondId),
+    loadHorecaOverridesVoorAvond(avondId)
   ]);
+  // Deel 170, Kay's verzoek: Horeca's eigen annuleringen/toevoegingen (zie
+  // loadHorecaOverridesVoorAvond) worden hieronder als laatste stap over de
+  // rauwe Bridge-/Golfdashboard-data gelegd -- vóór de rest van deze functie
+  // ook maar naar "wie eet er"-vragen kijkt. Zo kan een annulering nooit
+  // meer terugkomen na een Golfdashboard-hersync, en blijft een handmatige
+  // toevoeging altijd duidelijk als zodanig herkenbaar.
+  const annuleerOverrides = horecaOverrides.filter(o=>o.actie==='annuleren');
+  const toevoegOverrides = horecaOverrides.filter(o=>o.actie==='toevoegen');
+  const vindAnnulering = (kolom, waarde) => annuleerOverrides.find(o=>o[kolom]===waarde);
+
   // Deel 86: vegetarisch-keuze van de attendance-rij meegeven aan het
   // lid-object, zodat de namenlijst hieronder (scherm/print/mail) "(Vegetarisch)"
   // achter de naam kan tonen. Deel 164: die harde keuze is vervangen door een
@@ -6039,7 +6261,9 @@ async function berekenHorecaLijstHtml(avondId){
       const lid = leden.find(l=>l.id===r.lid_id);
       if(!lid) return null;
       const opmerkingDelen = [r.diner_opmerking, r.golfdashboard_opmerkingen].filter(Boolean);
-      return { ...lid, vegetarisch: r.vegetarisch === true, gasten: r.golfdashboard_gasten || 0, opmerkingen: opmerkingDelen.join('; ') };
+      const override = vindAnnulering('lid_id', lid.id);
+      return { ...lid, vegetarisch: r.vegetarisch === true, gasten: r.golfdashboard_gasten || 0, opmerkingen: opmerkingDelen.join('; '),
+        _annuleerFn: `annuleerHorecaReserveringLid('${avondId}','${lid.id}')`, _override: override };
     })
     .filter(Boolean);
   // Deel 55: een Invaller die voor deze avond op "eet mee" staat, hoort ook op
@@ -6048,20 +6272,59 @@ async function berekenHorecaLijstHtml(avondId){
   // horeca-lijst zelf. Geen Golfdashboard-koppeling, dus gasten:0; de
   // opmerking (deel 164) komt uit avond_invallers.diner_opmerking.
   invallerRowsVoorHoreca.filter(row=>row.diner===true).forEach(row=>{
-    eters.push({ voornaam: invallerLabel(row, invallerRowsVoorHoreca), achternaam: '', vegetarisch: row.vegetarisch === true, gasten: 0, opmerkingen: row.diner_opmerking || '' });
+    const override = vindAnnulering('invaller_row_id', row.id);
+    eters.push({ voornaam: invallerLabel(row, invallerRowsVoorHoreca), achternaam: '', vegetarisch: row.vegetarisch === true, gasten: 0, opmerkingen: row.diner_opmerking || '',
+      _annuleerFn: `annuleerHorecaReserveringInvaller('${avondId}','${row.id}')`, _override: override });
+  });
+  // Deel 170/171: handmatig door Horeca/Balie toegevoegde reserveringen --
+  // staan nergens anders (geen lid, geen Golfdashboard-rij), komen er dus
+  // als gewone regel bij, met een duidelijk label zodat niemand ze aanziet
+  // voor een echte Bridge- of Golfdashboard-aanmelding. Kay's melding (deel
+  // 171): zo'n toevoeging kwam altijd in de Bridge-lijst terecht, ook als
+  // het om een introducé ging die niet meespeelt -- de categorie (Bridge/
+  // Niet-Bridge, gekozen in het toevoeg-formulier) bepaalt nu in welke van
+  // de twee lijsten hieronder de reservering verschijnt.
+  const toevoegBridge = toevoegOverrides.filter(o=>o.categorie==='bridge');
+  const toevoegNietBridge = toevoegOverrides.filter(o=>o.categorie!=='bridge');
+  toevoegBridge.forEach(o=>{
+    eters.push({ voornaam: o.naam, achternaam: '', vegetarisch:false, gasten: o.aantal_gasten||0, opmerkingen: o.opmerking||'',
+      _handmatigToegevoegd:true, _overrideId: o.id });
   });
   eters.sort((a,b)=>a.voornaam.localeCompare(b.voornaam));
 
   // Deel 116, Kay's verzoek: schifting Bridge/Niet-Bridge op de Horecalijst --
   // "Niet-Bridge" zijn Golfdashboard-Clubschotel-diners zonder naam-match in
   // de ledenlijst (dus vermoedelijk geen Bridge-lid, zie golfdashboard-horeca-
-  // sync deel 112). Geen eigen rij in aanwezigheid (geen lid_id om aan te
+  // sync deel 112) plus (deel 171) handmatige toevoegingen met categorie
+  // 'niet_bridge'. Geen eigen rij in aanwezigheid (geen lid_id om aan te
   // koppelen), maar de keuken moet ze wel meetellen -- vandaar hier als losse
   // naam + eventueel gastenaantal/opmerking, apart van de Bridge-namenlijst
   // hierboven.
-  const nietBridge = nietBridgeRows.map(r=>({ naam: r.golfdashboard_naam, gasten: r.golfdashboard_gasten || 0, opmerkingen: r.golfdashboard_opmerkingen || '' }));
+  const nietBridge = nietBridgeRows.map(r=>{
+    const override = vindAnnulering('golfdashboard_review_id', r.id);
+    return { naam: r.golfdashboard_naam, gasten: r.golfdashboard_gasten || 0, opmerkingen: r.golfdashboard_opmerkingen || '',
+      _annuleerFn: `annuleerHorecaReserveringNietBridge('${avondId}','${r.id}')`, _override: override };
+  });
+  toevoegNietBridge.forEach(o=>{
+    nietBridge.push({ naam: o.naam, gasten: o.aantal_gasten||0, opmerkingen: o.opmerking||'', _handmatigToegevoegd:true, _overrideId: o.id });
+  });
+  nietBridge.sort((a,b)=>a.naam.localeCompare(b.naam));
 
-  horecaModalData = { avond, eters, tellingen, nietBridge };
+  // Actief = telt mee voor de keuken; geannuleerd = grijs/doorgestreept
+  // met Herstel, blijft zichtbaar zodat niets stilletjes verdwijnt (zelfde
+  // soort veiligheidsnet als elders bij Balie).
+  const actieveEters = eters.filter(l=>!l._override);
+  const geannuleerdeEters = eters.filter(l=>l._override);
+  const actieveNietBridge = nietBridge.filter(p=>!p._override);
+  const geannuleerdeNietBridge = nietBridge.filter(p=>p._override);
+
+  // horecaModalData voedt ook Afdrukken/Mailen (drukHorecaLijstAf/
+  // mailHorecaLijst) -- die moeten uitsluitend de ACTIEVE lijst krijgen, de
+  // keuken hoeft een geannuleerde naam niet op de uitdraai te zien.
+  horecaModalData = { avond, eters: actieveEters, tellingen, nietBridge: actieveNietBridge };
+
+  const labelGezetDoor = w => w==='horeca' ? 'Horeca' : (w==='balie' ? 'Balie' : (w==='admin' ? 'Admin' : 'onbekend'));
+  const tijdKort = iso => { try{ return new Date(iso).toLocaleTimeString('nl-NL', {hour:'2-digit',minute:'2-digit'}); }catch(e){ return ''; } };
 
   // Deel 80, Kay's melding: kolommen moesten "down & across" gaan i.p.v.
   // across & down -- native CSS-multikolom (columns:N) vult altijd eerst een
@@ -6075,27 +6338,66 @@ async function berekenHorecaLijstHtml(avondId){
   // aantal kolommen hangt nu af van het aantal namen (zie
   // berekenHorecaKolomAantal hieronder): pas vanaf een aantal dat één kolom
   // niet meer comfortabel is, gaat de lijst over 2 of 3 kolommen verdelen.
-  const naamHtml = (l,i) => `<div style="display:flex;gap:8px;padding:5px 2px;border-bottom:1px solid var(--border);break-inside:avoid">
+  const naamHtml = (l,i) => {
+    const labelHtml = l._handmatigToegevoegd ? ` <span class="sub">— handmatig toegevoegd</span>` : '';
+    const knopHtml = !bewerkbaar ? '' : (l._handmatigToegevoegd
+      ? `<button class="btn btn-sm btn-danger" onclick="verwijderHorecaOverride('${l._overrideId}','${avondId}')">Verwijderen</button>`
+      : `<button class="btn btn-sm btn-danger" onclick="${l._annuleerFn}">Annuleren</button>`);
+    return `<div style="display:flex;gap:8px;padding:5px 2px;border-bottom:1px solid var(--border);break-inside:avoid;align-items:center">
         <span style="color:var(--text-secondary);width:20px;flex-shrink:0">${i+1}</span>
-        <span>${escHtml(l.voornaam)} ${escHtml(l.achternaam)}${l.gasten ? ' +'+l.gasten : ''}${l.vegetarisch ? ' (Vegetarisch)' : ''}${l.opmerkingen ? ' ('+escHtml(l.opmerkingen)+')' : ''}</span>
+        <span style="flex:1 1 auto;min-width:0">${escHtml(l.voornaam)} ${escHtml(l.achternaam)}${l.gasten ? ' +'+l.gasten : ''}${l.vegetarisch ? ' (Vegetarisch)' : ''}${l.opmerkingen ? ' ('+escHtml(l.opmerkingen)+')' : ''}${labelHtml}</span>
+        ${knopHtml}
       </div>`;
-  const kolommenHtml = eters.length
-    ? `<div style="columns:${berekenHorecaKolomAantal(eters.length)};column-gap:14px">${eters.map((l,i)=>naamHtml(l,i)).join('')}</div>`
+  };
+  const kolommenHtml = actieveEters.length
+    ? `<div style="columns:${berekenHorecaKolomAantal(actieveEters.length)};column-gap:14px">${actieveEters.map((l,i)=>naamHtml(l,i)).join('')}</div>`
     : `<div class="empty">Geen aanmeldingen voor horeca</div>`;
 
   // Alleen een "Bridge"/"Niet-Bridge"-koppenschifting laten zien zodra er
   // ook echt Niet-Bridge-namen zijn -- op een gewone avond zonder zo'n geval
   // blijft dit scherm exact zoals het was, geen onnodige extra koppen.
-  const toonSchifting = nietBridge.length > 0;
+  const toonSchifting = actieveNietBridge.length > 0;
   const bridgeKopHtml = toonSchifting ? `<div style="font-weight:600;font-size:13px;color:var(--text-secondary);margin-bottom:6px">Bridge</div>` : '';
   const nietBridgeHtml = toonSchifting ? `
     <div style="margin-top:16px">
       <div style="font-weight:600;font-size:13px;color:var(--text-secondary);margin-bottom:6px">Niet-Bridge</div>
-      <div>${nietBridge.map((p,i)=>`<div style="display:flex;gap:8px;padding:5px 2px;border-bottom:1px solid var(--border);break-inside:avoid">
+      <div>${actieveNietBridge.map((p,i)=>{
+            // Deel 171: handmatige Niet-Bridge toevoeging -- zelfde label/knop-
+            // patroon als naamHtml hierboven gebruikt voor de Bridge-lijst.
+            const labelHtml = p._handmatigToegevoegd ? ` <span class="sub">— handmatig toegevoegd</span>` : '';
+            const knopHtml = !bewerkbaar ? '' : (p._handmatigToegevoegd
+              ? `<button class="btn btn-sm btn-danger" onclick="verwijderHorecaOverride('${p._overrideId}','${avondId}')">Verwijderen</button>`
+              : `<button class="btn btn-sm btn-danger" onclick="${p._annuleerFn}">Annuleren</button>`);
+            return `<div style="display:flex;gap:8px;padding:5px 2px;border-bottom:1px solid var(--border);break-inside:avoid;align-items:center">
             <span style="color:var(--text-secondary);width:20px;flex-shrink:0">${i+1}</span>
-            <span>${escHtml(p.naam)}${p.gasten ? ' +'+p.gasten : ''}${p.opmerkingen ? ' ('+escHtml(p.opmerkingen)+')' : ''}</span>
-          </div>`).join('')}</div>
+            <span style="flex:1 1 auto;min-width:0">${escHtml(p.naam)}${p.gasten ? ' +'+p.gasten : ''}${p.opmerkingen ? ' ('+escHtml(p.opmerkingen)+')' : ''}${labelHtml}</span>
+            ${knopHtml}
+          </div>`;}).join('')}</div>
     </div>` : '';
+
+  // Deel 170: de grijze "Geannuleerd"-sectie -- blijft zichtbaar (niet alleen
+  // voor Horeca/Balie, ook voor Admin) zodat iedereen kan zien wat er is
+  // afgemeld en door wie, met voor Horeca/Balie zelf meteen een Herstel-knop
+  // als het een vergissing was.
+  const geannuleerdAlles = [...geannuleerdeEters, ...geannuleerdeNietBridge];
+  const geannuleerdHtml = geannuleerdAlles.length ? `
+    <div style="margin-top:16px">
+      <div style="font-weight:600;font-size:13px;color:var(--text-secondary);margin-bottom:6px">Geannuleerd</div>
+      <div>${geannuleerdAlles.map(l=>{
+            const naamTekst = l.naam || `${l.voornaam} ${l.achternaam}`.trim();
+            const wie = `${labelGezetDoor(l._override.gezet_door)} · ${tijdKort(l._override.gezet_op)}`;
+            const herstelKnop = bewerkbaar ? `<button class="btn btn-sm" onclick="verwijderHorecaOverride('${l._override.id}','${avondId}')">Herstel</button>` : '';
+            return `<div style="display:flex;gap:8px;padding:5px 2px;border-bottom:1px solid var(--border);align-items:center;opacity:.55">
+              <span style="flex:1 1 auto;min-width:0;text-decoration:line-through">${escHtml(naamTekst)}</span>
+              <span class="sub" style="flex-shrink:0">${escHtml(wie)}</span>
+              ${herstelKnop}
+            </div>`;
+          }).join('')}</div>
+    </div>` : '';
+
+  const toevoegKnopHtml = bewerkbaar
+    ? `<button type="button" class="btn btn-sm" style="margin-bottom:14px" onclick="openHorecaReserveringModal('${avondId}')">+ Reservering toevoegen</button>`
+    : '';
 
   const kopHtml = `
     <div class="sub" style="margin-bottom:2px">${fmtDatumVol(avond.datum)}</div>
@@ -6105,8 +6407,10 @@ async function berekenHorecaLijstHtml(avondId){
       <div class="stat"><b>${tellingen.aanmeldingen}</b><span>Aantal Bridge</span></div>
       <div class="stat"><b>${tellingen.tafels}</b><span>Aantal tafels</span></div>
     </div>
+    ${toevoegKnopHtml}
     <div style="margin-bottom:14px">${bridgeKopHtml}${kolommenHtml}</div>
-    ${nietBridgeHtml}`;
+    ${nietBridgeHtml}
+    ${geannuleerdHtml}`;
 
   return { avond, tellingen, kopHtml };
 }
@@ -6144,7 +6448,10 @@ async function toonHorecaOverzicht(avondId){
 async function toonBalieHorecaLijst(avondId){
   const el = document.getElementById('balie-horeca-lijst');
   if(!el) return;
-  const resultaat = await berekenHorecaLijstHtml(avondId);
+  // Deel 170: hier (en alleen hier, en in Admin's eigen popup hierboven NIET)
+  // bewerkbaar:true -- dit tabblad is precies "Horeca-login + Balie > Horeca"
+  // waar Kay de Toevoegen/Annuleren-knoppen wilde.
+  const resultaat = await berekenHorecaLijstHtml(avondId, { bewerkbaar: true });
   if(!resultaat){ el.innerHTML = '<div class="empty">Geen speelavond geselecteerd.</div>'; return; }
 
   el.innerHTML = `
