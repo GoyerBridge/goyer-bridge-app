@@ -682,7 +682,7 @@
       </p>
     </div>
 
-    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.16.1</p>
+    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.18.1</p>
   </div>
 </div>
 
@@ -1168,6 +1168,7 @@ async function loadInstellingen(){
 // Koffertjes
 let koffertjeOpenCache = null;      // alle open bestellingen (nog niet teruggebracht/geannuleerd), of null = nog niet geladen
 let koffertjeBlokkadeCache = null;  // alle open blokkades (deel 54, nog niet vrijgegeven), of null = nog niet geladen
+let koffertjeNieuwCache = null;      // deel 172: koffertje_nummers die als "Nieuw" zijn gemarkeerd, of null = nog niet geladen
 let koffertjeHistorieCache = {};    // lid_id -> laatste 10 bestellingen van dat lid
 let koffertjeModalData = null;
 let baliePollTimer = null;
@@ -9513,6 +9514,35 @@ async function loadKoffertjeBlokkades(force){
   return koffertjeBlokkadeCache;
 }
 
+// Deel 172, Kay's verzoek: een beschikbaar koffertje kan als "Nieuw" worden
+// gemarkeerd (los bijgehouden, net als koffertje_blokkades hierboven — geen
+// status, puur een vlaggetje per koffertje_nummer). Alleen zichtbaar zolang
+// het koffertje ook daadwerkelijk beschikbaar is (zie renderAdminKoffertjeKolom);
+// de markering zelf blijft gewoon bestaan ook als het koffertje ondertussen
+// geblokkeerd of uitgeleend is, zodat "Nieuw" vanzelf weer verschijnt zodra
+// het weer beschikbaar komt.
+async function loadKoffertjeNieuwMarkeringen(force){
+  if(koffertjeNieuwCache && !force) return koffertjeNieuwCache;
+  const { data, error } = await db.from('koffertje_nieuw_markeringen').select('*');
+  if(error){ toast('Kon Nieuw-markeringen niet laden'); return koffertjeNieuwCache || []; }
+  koffertjeNieuwCache = data || [];
+  return koffertjeNieuwCache;
+}
+
+// aangevinkt=true: markeren (negeert een eventuele dubbele klik — verwijdert
+// eerst een eventuele bestaande rij voor ditzelfde nummer, dan pas invoegen,
+// zodat er nooit twee rijen voor hetzelfde koffertje kunnen ontstaan).
+// aangevinkt=false: de markering weer verwijderen.
+async function zetKoffertjeNieuw(nummer, aangevinkt){
+  await db.from('koffertje_nieuw_markeringen').delete().eq('koffertje_nummer', nummer);
+  if(aangevinkt){
+    const { error } = await db.from('koffertje_nieuw_markeringen').insert({ koffertje_nummer: nummer });
+    if(error){ toast('Markeren als Nieuw mislukt'); koffertjeNieuwCache = null; return; }
+  }
+  koffertjeNieuwCache = null;
+  await herlaadKoffertjesHuidigeScherm();
+}
+
 // Laatste 10 (niet-geannuleerde) bestellingen van één lid — puur om op het
 // scherm te tonen wanneer hij een koffertje voor het laatst heeft gespeeld,
 // zodat hij niet per ongeluk vlak achter elkaar dezelfde koffer weer kiest.
@@ -9834,8 +9864,14 @@ function openKoffertjeBestelModal(nummer){
   const opties = [...leden].sort((a,b)=>a.voornaam.localeCompare(b.voornaam))
     .map(l=>`<option value="${l.id}">${l.voornaam} ${l.achternaam}</option>`).join('');
   const isoVroegste = koffertjeDatumNaarIso(berekenKoffertjeOphaalDatum());
+  // Deel 172: huidige Nieuw-markering van dit koffertje, om de checkbox
+  // hieronder bij openen meteen in de juiste stand te zetten.
+  const isNieuw = (koffertjeNieuwCache||[]).some(r=>r.koffertje_nummer===nummer);
   document.getElementById('koffertjeModal-inhoud').innerHTML = `
-    <div style="font-weight:600;margin-bottom:14px">Koffertje ${nummer} bestellen namens...</div>
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px">
+      <div style="font-weight:600">Koffertje ${nummer} bestellen namens...</div>
+      <button class="modal-sluit-knop" onclick="sluitKoffertjeModal()" title="Sluiten" aria-label="Sluiten">✕</button>
+    </div>
     <div class="form-group">
       <label>Lid</label>
       <select id="koffertje-bestel-lid"><option value="">Kies een lid...</option>${opties}</select>
@@ -9847,11 +9883,11 @@ function openKoffertjeBestelModal(nummer){
     <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
       <button class="btn btn-primary" style="justify-content:center" onclick="bevestigKoffertjeBestelModal(false)">Bestellen</button>
       <button class="btn" style="justify-content:center" onclick="bevestigKoffertjeBestelModal(true)">Nu direct uitgeven</button>
-      <button class="btn" style="flex-direction:column;gap:0;line-height:1.3;padding-top:6px;padding-bottom:6px" onclick="blokkeerKoffertje(${nummer})">
-        <div>Blokkeren</div>
-        <div class="sub" style="font-size:11px">Admin</div>
-      </button>
-      <button class="btn btn-sm" style="justify-content:center" onclick="sluitKoffertjeModal()">Annuleren</button>
+      <button class="btn" style="justify-content:center" onclick="blokkeerKoffertje(${nummer})">Blokkeren</button>
+      <label style="display:flex;align-items:center;gap:8px;padding:6px 2px;cursor:pointer">
+        <input type="checkbox" id="koffertje-bestel-nieuw" ${isNieuw ? 'checked' : ''} onchange="zetKoffertjeNieuw(${nummer}, this.checked)">
+        <span>Nieuw</span>
+      </label>
     </div>`;
   document.getElementById('koffertjeModal').classList.remove('hidden');
 }
@@ -10042,7 +10078,7 @@ async function renderKoffertjeTab(){
 // koffertje verdwijnt normaal helemaal uit `open` (terecht, voor de rest van
 // de app is het weer "beschikbaar") — deze ghost-tegel houdt 'm nog even
 // zichtbaar mét een Herstel-mogelijkheid, precies zoals bij Balie.
-function renderAdminKoffertjeKolom(g, open, recentTeruggebracht, blokkades){
+function renderAdminKoffertjeKolom(g, open, recentTeruggebracht, blokkades, nieuwMarkeringen){
   const toonGhost = iso => isVandaagAmsterdam(iso) && huidigAmsterdamUur() < 21;
   const tegels = [];
   for(let n=g.van; n<=g.tot; n++){
@@ -10069,6 +10105,12 @@ function renderAdminKoffertjeKolom(g, open, recentTeruggebracht, blokkades){
       } else {
         klasse += ' koffertje-beschikbaar';
         klik = `onclick="openKoffertjeBestelModal(${n})"`;
+        // Deel 172/173, Kay's verzoek: "Nieuw"-label alleen op een echt
+        // beschikbare tegel — niet op geblokkeerd/uitgeleend, ook niet als
+        // de markering daar (ongewijzigd) nog onder zit. Op de bovenste regel
+        // (koffertje-lid) i.p.v. de onderste — die is al vetgedrukt (font-
+        // weight:600, zie stylesheet), precies wat Kay vroeg.
+        if((nieuwMarkeringen||[]).some(r=>r.koffertje_nummer===n)) lidNaam = 'Nieuw';
       }
     } else {
       const lid = leden.find(l=>l.id===rij.lid_id);
@@ -10175,11 +10217,12 @@ async function renderAdminKoffertjesPagina(){
   const c = document.getElementById('admin-koffertjes-content');
   if(!c) return;
   c.innerHTML = '<div class="empty">Laden...</div>';
-  const [open, recentTeruggebracht, blokkades, leenfrequentie] = await Promise.all([
+  const [open, recentTeruggebracht, blokkades, leenfrequentie, nieuwMarkeringen] = await Promise.all([
     loadKoffertjeOpen(true),
     loadKoffertjeRecentTeruggebracht(),
     loadKoffertjeBlokkades(true),
-    laadKoffertjeLeenfrequentie()
+    laadKoffertjeLeenfrequentie(),
+    loadKoffertjeNieuwMarkeringen(true)
   ]);
   // Een geblokkeerd koffertje telt niet meer mee als "beschikbaar" (het is
   // immers niet te bestellen) — vandaar hier ook van AANTAL_KOFFERTJES
@@ -10197,7 +10240,7 @@ async function renderAdminKoffertjesPagina(){
     </div>
     <p class="sub" style="margin-bottom:6px;padding:0 6px">Tik op een beschikbaar koffertje om namens een lid te bestellen (of te blokkeren), op een uitstaand koffertje voor de acties (uitgeven/terugbrengen/annuleren), of op een geblokkeerd koffertje om het weer vrij te geven.</p>
     <p class="sub" style="margin-bottom:10px;line-height:1.6;padding:0 6px">Kleuren: <strong style="color:var(--success-text)">Groen</strong> = beschikbaar. <strong style="color:var(--success-strong-bg)">Donkergroen</strong> = besteld, wacht op ophalen. <strong style="color:var(--geel-text)">Geel</strong> = niet op tijd opgehaald. <strong style="color:var(--warning-text)">Oranje</strong> = uitgeleend. <strong style="color:var(--danger-strong-bg)">Donkerrood</strong> = langer dan tien dagen uitgeleend. <strong style="color:var(--text-secondary)">Grijs</strong> = vandaag teruggebracht. <strong style="color:var(--info-text)">Blauw</strong> = geblokkeerd door Admin.</p>
-    <div class="indeling-kolommen">${KOFFERTJE_GROEPEN.map(g=>renderAdminKoffertjeKolom(g, open, recentTeruggebracht, blokkades)).join('')}</div>
+    <div class="indeling-kolommen">${KOFFERTJE_GROEPEN.map(g=>renderAdminKoffertjeKolom(g, open, recentTeruggebracht, blokkades, nieuwMarkeringen)).join('')}</div>
     ${koffertjeLeenfrequentieHtml(leenfrequentie)}`;
 }
 
@@ -10356,10 +10399,7 @@ async function openKoffertjeHerstelModal(rowId){
 async function renderBaliePagina(){
   const c = document.getElementById('balie-content');
   if(!c) return;
-  const [open, recentTeruggebracht] = await Promise.all([
-    loadKoffertjeOpen(true),
-    loadKoffertjeRecentTeruggebracht()
-  ]);
+  const open = await loadKoffertjeOpen(true);
   // Grijze Herstel-tegels blijven zichtbaar t/m 21:00 (Kay: "tot reset nadat
   // de balie sluit") — daarna begint het scherm weer "schoon" voor de
   // volgende speelavond, ook al is het qua kalenderdatum nog dezelfde dag.
@@ -10377,11 +10417,6 @@ async function renderBaliePagina(){
   const wachtend = [...vandaagActief.map(r=>({r,ghost:false})), ...wachtendGhost.map(r=>({r,ghost:true}))]
     .sort((a,b)=>a.r.koffertje_nummer-b.r.koffertje_nummer);
 
-  const uitgeleendActief = open.filter(r=>r.opgehaald_op && !r.teruggebracht_op);
-  const uitgeleendGhost = recentTeruggebracht.filter(r=>toonGhost(r.teruggebracht_op));
-  const uitgeleend = [...uitgeleendActief.map(r=>({r,ghost:false})), ...uitgeleendGhost.map(r=>({r,ghost:true}))]
-    .sort((a,b)=>a.r.koffertje_nummer-b.r.koffertje_nummer);
-
   c.innerHTML = `
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-sm" onclick="drukKoffertjeLijstAf()">Print lijst van vandaag</button>
@@ -10397,13 +10432,14 @@ async function renderBaliePagina(){
       <div class="balie-grid">
         ${wachtend.length ? wachtend.map(x=>balieKaartHtml(x.r,'opgehaald_op',x.ghost,true)).join('') : '<div class="empty">Geen koffertjes die opgehaald moeten worden</div>'}
       </div>
-    </div>
-    <div class="balie-sectie balie-sectie-terugbrengen">
-      <div style="font-weight:600;margin:0 0 8px">Uitgeleende koffertjes (${uitgeleendActief.length})</div>
-      <div class="balie-grid">
-        ${uitgeleend.length ? uitgeleend.map(x=>balieKaartHtml(x.r,'teruggebracht_op',x.ghost)).join('') : '<div class="empty">Geen koffertjes uitgeleend</div>'}
-      </div>
     </div>`;
+    // Deel 172, Kay's verzoek: de sectie "Uitgeleende koffertjes" (teruggbrengen-
+    // registratie) is hier bewust verwijderd — Balie hoeft alleen nog te zien
+    // welke koffertjes vandaag worden opgehaald. Bevestigd met Kay dat de
+    // teruggebracht-registratie voor Balie niet meer nodig is (eerder kon dat
+    // alleen via deze sectie, zie balieKaartHtml's 'teruggebracht_op'-pad,
+    // dat verder ongewijzigd blijft staan voor Admin's eigen koffertjes-
+    // overzicht hierboven in renderAdminKoffertjeKolom).
 
   // Geluidje bij een nieuwe bestelling t.o.v. de vorige keer dat dit scherm ververst
   // is — niet bij de allereerste keer (anders piept het meteen bij het inloggen als
@@ -10434,7 +10470,6 @@ function drukKoffertjeLijstAf(){
   const open = koffertjeOpenCache || [];
   const naamVoorRij = r => { const l = leden.find(x=>x.id===r.lid_id); return l ? l.voornaam+' '+l.achternaam : 'Onbekend'; };
   const wachtend = open.filter(r=>!r.opgehaald_op && koffertjeIsOphaalbaar(r)).sort((a,b)=>a.koffertje_nummer-b.koffertje_nummer);
-  const uitgeleend = open.filter(r=>r.opgehaald_op && !r.teruggebracht_op).sort((a,b)=>a.koffertje_nummer-b.koffertje_nummer);
 
   // vinkjeLabel: kolomkop van de nieuwe, lege checkbox-kolom rechts — Kay's
   // verzoek: op deze papieren lijst kan Balie tijdens de dag met de hand
@@ -10456,19 +10491,20 @@ function drukKoffertjeLijstAf(){
       </tr>`).join('') : `<tr><td colspan="4" style="padding:10px 8px;color:#888;text-align:center">Geen</td></tr>`}</tbody>
     </table>`;
 
+  // Deel 172, Kay's verzoek: de "Uitgeleende koffertjes"-sectie is ook hier
+  // (net als op het Balie-scherm zelf) verwijderd — deze printlijst toont nu
+  // alleen nog de koffertjes die vandaag opgehaald moeten worden.
   const lijstHtml = `
     <div style="font-family:Arial,Helvetica,sans-serif;color:#111">
       <div style="font-size:20px;font-weight:800;margin-bottom:4px;color:#111">Goyer Bridge — Koffertjeslijst</div>
       <div style="font-size:14px;margin-bottom:12px">${fmtDatumVol(new Date())}</div>
       <div style="font-size:14px;font-weight:700;margin-bottom:4px">Koffertjes die vandaag worden opgehaald (${wachtend.length})</div>
       ${tabelHtml(wachtend, 'besteld_op', 'Besteld op', 'Opgehaald')}
-      <div style="font-size:14px;font-weight:700;margin-bottom:4px">Koffertjes die zijn uitgeleend (${uitgeleend.length})</div>
-      ${tabelHtml(uitgeleend, 'opgehaald_op', 'Opgehaald op', 'Teruggebracht')}
     </div>`;
 
   // Deel 159/161, zelfde reden/aanpak als bij drukHorecaLijstAf hierboven.
   if(isIosBeginschermApp()){
-    deelOfDownloadPdf(bouwKoffertjesLijstPdf(wachtend, uitgeleend, naamVoorRij), `Koffertjeslijst ${fmtDatumVol(new Date())}.pdf`);
+    deelOfDownloadPdf(bouwKoffertjesLijstPdf(wachtend, naamVoorRij), `Koffertjeslijst ${fmtDatumVol(new Date())}.pdf`);
     return;
   }
 
@@ -10482,7 +10518,7 @@ function drukKoffertjeLijstAf(){
 // schermweergave hierboven), gebruikt door drukKoffertjeLijstAf op een
 // iOS-toestel in beginscherm-modus -- zie deelOfDownloadPdf (bij
 // drukHorecaLijstAf) voor waarom.
-function bouwKoffertjesLijstPdf(wachtend, uitgeleend, naamVoorRij){
+function bouwKoffertjesLijstPdf(wachtend, naamVoorRij){
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const datumLabel = fmtDatumVol(new Date());
@@ -10532,7 +10568,6 @@ function bouwKoffertjesLijstPdf(wachtend, uitgeleend, naamVoorRij){
   };
 
   tekenTabel('Koffertjes die vandaag worden opgehaald', wachtend, 'besteld_op', 'Besteld op', 'Opgehaald');
-  tekenTabel('Koffertjes die zijn uitgeleend', uitgeleend, 'opgehaald_op', 'Opgehaald op', 'Teruggebracht');
 
   return doc;
 }
