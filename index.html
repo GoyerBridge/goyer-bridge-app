@@ -682,7 +682,7 @@
       </p>
     </div>
 
-    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.18.1</p>
+    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.19.0</p>
   </div>
 </div>
 
@@ -2229,9 +2229,27 @@ function urenTotAvondStart(avond){
 // horeca-keuze (zelfde rood/groen bestek-icoontje als in Admin > Indeling,
 // hier alleen ter info, niet aanklikbaar om te wijzigen) achter de naam. Klik
 // op een naam opent de bel/mail-keuze (toonContactKeuze).
-function voorlopigeAanmeldingenHtml(records){
+// Deel 174, Kay's verzoek: blauw ook als een speler al (handmatig) is ingedeeld
+// via Admin > Indeling (avond_voorkeur_paren) -- ook als de startlijst nog niet
+// is gepubliceerd. Dat kan een heel ander koppel zijn dan de vaste partner
+// (bv. omdat de vaste partner afwezig is en de beheerder vast een vervanger
+// heeft gekozen), dus dit is een aanvullende, onafhankelijke test naast de
+// bestaande vaste-partner-aangemeld-test hieronder -- geen van beide sluit de
+// ander uit, beide maken iemand blauw. Een koppeling telt alleen mee als
+// allebei de leden op dit moment ook echt aangemeld staan (zelfde "geldig"-
+// voorwaarde als bij de echte indelingsberekening in berekenIndelingVoorGroep),
+// zodat een koppeling met een inmiddels afgemelde partner hier niet alsnog
+// blauw kleurt.
+async function voorlopigeAanmeldingenHtml(avondId, records){
   const recordMap = {};
   records.forEach(r=>{ recordMap[r.lid_id] = r.aanwezig; });
+  const voorkeurParen = await loadVoorkeurParenVoorAvond(avondId);
+  const ingedeeldSet = new Set();
+  voorkeurParen.forEach(row=>{
+    if(recordMap[row.lid_a_id]===true && recordMap[row.lid_b_id]===true){
+      ingedeeldSet.add(row.lid_a_id); ingedeeldSet.add(row.lid_b_id);
+    }
+  });
   const rijen = records.filter(r=>r.aanwezig===true)
     .map(r=>({ lid: leden.find(l=>l.id===r.lid_id), diner: r.diner===true }))
     .filter(x=>x.lid)
@@ -2248,7 +2266,7 @@ function voorlopigeAanmeldingenHtml(records){
   // dit raakt verder geen functionaliteit.
   const rijHtml = ({ lid: l, diner }) => {
     const heeftPartnerAangemeld = !!(l.vaste_partner_id && recordMap[l.vaste_partner_id] === true);
-    const kleur = heeftPartnerAangemeld ? 'var(--info-text)' : 'var(--danger-text)';
+    const kleur = (heeftPartnerAangemeld || ingedeeldSet.has(l.id)) ? 'var(--info-text)' : 'var(--danger-text)';
     return `<div class="indeling-naam" style="cursor:pointer" onclick="toonContactKeuze('${l.id}')">
         <span class="naam-tekst" style="color:${kleur}">${l.voornaam} ${l.achternaam}</span>
         <span class="horeca-icoon" style="flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-radius:50%;font-size:9px;background:${diner ? 'var(--success-bg)' : 'var(--danger-bg)'};color:${diner ? 'var(--success-text)' : 'var(--danger-text)'}" title="${diner ? 'Eet mee' : 'Eet niet mee'}">🍴</span>
@@ -5114,11 +5132,11 @@ async function renderIndelingContent(){
   if(isAangemeld){
     const uren = urenTotAvondStart(avond);
     if(uren <= 24){
-      html += avond.gepubliceerd ? await volledigeIndelingHtml() : voorlopigeAanmeldingenHtml(records);
+      html += avond.gepubliceerd ? await volledigeIndelingHtml() : await voorlopigeAanmeldingenHtml(avond.id, records);
     } else if(avond.gepubliceerd){
       html += await volledigeIndelingHtml();
     } else if(bepaalVorigeSpeelavond()){
-      html += voorlopigeAanmeldingenHtml(records);
+      html += await voorlopigeAanmeldingenHtml(avond.id, records);
     } else {
       html += '<div class="empty">Nog geen indeling bekend. Zodra de beheerder een speelavond heeft ingedeeld en gepubliceerd, verschijnt deze hier.</div>';
     }
