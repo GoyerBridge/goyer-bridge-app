@@ -682,7 +682,7 @@
       </p>
     </div>
 
-    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.19.0</p>
+    <p style="font-size:11px;color:var(--text-muted);text-align:center;margin-top:24px;line-height:1.6">&copy; 2026 VanDeLinde Consulting BV<br>v3.20.0</p>
   </div>
 </div>
 
@@ -989,6 +989,18 @@
 <div id="omschrijvingModal" class="modal-overlay hidden" onclick="if(event.target===this) sluitOmschrijvingModal()">
   <div class="modal-box" style="max-width:420px">
     <div id="omschrijvingModal-inhoud"></div>
+  </div>
+</div>
+
+<!-- Deel 176, Kay's verzoek: wie zich afmeldt voor bridge (zelf via de app,
+     of door de Admin uitgeschreven) en daarbij nog wél voor het eten
+     aangemeld staat, krijgt hier de vraag of die eten-aanmelding ook
+     vervalt -- zie setAanwezig/toonAfmeldDinerModal/bevestigAfmeldDiner
+     hieronder. Klikken buiten de modal telt als "Nee" (eten blijft staan),
+     zodat de al bevestigde bridge-afmelding nooit stil blijft hangen. -->
+<div id="afmeldDinerModal" class="modal-overlay hidden" onclick="if(event.target===this) bevestigAfmeldDiner(false)">
+  <div class="modal-box" style="max-width:360px">
+    <div id="afmeldDinerModal-inhoud"></div>
   </div>
 </div>
 
@@ -5885,6 +5897,30 @@ async function setAanwezig(avondId, lidId, aanwezig){
   // -- anders zou een simpele aan/afmelden hier ongemerkt de eerder ingevulde
   // opmerking wissen.
   const bestaand = (aanwezigheidCache[avondId] || []).find(r=>r.lid_id===lidId);
+
+  // Deel 176, Kay's verzoek: bij het AFmelden voor bridge (aanwezig wordt
+  // false) -- of dat nu een lid zelf doet (handleZelfAanwezigWijziging) of
+  // de Admin via "uitschrijven" (bevestigUitschrijven)/de +/- toggle
+  // (toggleAanwezig), allemaal via deze ene functie -- stond de eten-
+  // aanmelding hierboven altijd stilzwijgend ongewijzigd (bewust, zie de
+  // opmerking erboven: een simpele toggle mag niet ongemerkt wissen). Is er
+  // echter daadwerkelijk een eten-aanmelding, dan is dat voortaan een
+  // bewuste keuze i.p.v. een automatisme: eerst vragen via
+  // afmeldDinerModal/bevestigAfmeldDiner, die daarna zelf de schrijfactie
+  // hieronder (schrijfAanwezig) afmaakt met de gekozen diner-waarde.
+  if(aanwezig === false && bestaand?.diner === true){
+    toonAfmeldDinerModal(avondId, lidId);
+    return;
+  }
+
+  await schrijfAanwezig(avondId, lidId, aanwezig, bestaand);
+}
+
+// Deel 176: de eigenlijke schrijfactie, losgetrokken van setAanwezig
+// hierboven zodat zowel het directe pad (geen eten-aanmelding om over te
+// vragen, of juist aanmelden voor bridge) als de twee keuzes uit
+// afmeldDinerModal hier samenkomen.
+async function schrijfAanwezig(avondId, lidId, aanwezig, bestaand){
   const { error } = await db.from('aanwezigheid').upsert({
     speelavond_id: avondId,
     lid_id: lidId,
@@ -5896,6 +5932,45 @@ async function setAanwezig(avondId, lidId, aanwezig){
   if(error){ toast('Opslaan mislukt'); return; }
   delete aanwezigheidCache[avondId];
   await renderAanwezigContent();
+}
+
+// Deel 176, Kay's verzoek: pop-up die vraagt of de eten-aanmelding ook moet
+// vervallen, zodra iemand die voor bridge wordt afgemeld nog wél voor het
+// eten stond aangemeld (zie setAanwezig hierboven). Werkt voor zowel het
+// zelf-afmelden-pad als het Admin-pad, want beide lopen via setAanwezig.
+let afmeldDinerContext = null; // { avondId, lidId }
+
+function toonAfmeldDinerModal(avondId, lidId){
+  const avond = speelavonden.find(a=>a.id===avondId);
+  const lid = leden.find(l=>l.id===lidId);
+  const naam = lid ? `${lid.voornaam} ${lid.achternaam}` : 'Deze speler';
+  const horecaNaam = (avond?.horeca && avond.horeca !== 'Geen') ? avond.horeca : 'het eten';
+  afmeldDinerContext = { avondId, lidId };
+  document.getElementById('afmeldDinerModal-inhoud').innerHTML = `
+    <div style="font-weight:600;margin-bottom:10px">${escHtml(naam)} is afgemeld voor bridge</div>
+    <p style="margin:0 0 18px">${escHtml(naam)} staat nog aangemeld voor ${escHtml(horecaNaam)}. Ook afmelden voor ${escHtml(horecaNaam)}?</p>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <button type="button" class="btn btn-primary" style="justify-content:center" onclick="bevestigAfmeldDiner(true)">Ja, ook afmelden voor ${escHtml(horecaNaam)}</button>
+      <button type="button" class="btn" style="justify-content:center" onclick="bevestigAfmeldDiner(false)">Nee, blijft aangemeld voor ${escHtml(horecaNaam)}</button>
+    </div>`;
+  document.getElementById('afmeldDinerModal').classList.remove('hidden');
+}
+
+// aanwezig staat hier al vast op false (deze modal verschijnt alleen bij het
+// afmelden) -- alleen de diner-waarde hangt af van de keuze. ookDinerAfmelden
+// is ook de waarde die de modal-overlay's eigen klik-buiten-de-modal
+// doorgeeft (false, dus "Nee"), zodat de al bevestigde bridge-afmelding
+// nooit onopgeslagen blijft hangen.
+async function bevestigAfmeldDiner(ookDinerAfmelden){
+  if(!afmeldDinerContext){ document.getElementById('afmeldDinerModal').classList.add('hidden'); return; }
+  const { avondId, lidId } = afmeldDinerContext;
+  const bestaand = (aanwezigheidCache[avondId] || []).find(r=>r.lid_id===lidId);
+  afmeldDinerContext = null;
+  document.getElementById('afmeldDinerModal').classList.add('hidden');
+  const dinerWaarden = ookDinerAfmelden
+    ? { ...bestaand, diner: false, diner_opmerking: null }
+    : bestaand;
+  await schrijfAanwezig(avondId, lidId, false, dinerWaarden);
 }
 
 async function setDiner(avondId, lidId, diner){
